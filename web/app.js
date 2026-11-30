@@ -784,7 +784,7 @@ function renderExamList() {
     const active = state.examPaper && state.examPaper.exam_id === item.exam_id;
     const canRetake = item.completed && (item.retake_left || 0) > 0;
     action.textContent = canRetake ? "重考" : item.completed ? "已完成" : active ? "继续" : "开始";
-    action.disabled = state.examStarting || Boolean(state.examPaper && !active)
+    action.disabled = state.examStarting || state.retaking || Boolean(state.examPaper && !active)
       || (item.completed && !canRetake);
     action.title = canRetake
       ? `可重考 ${item.retake_left} 次`
@@ -814,25 +814,32 @@ function renderExamList() {
 }
 
 async function restartExam(item) {
+  if (state.retaking || state.examStarting) return;
   const left = item.retake_left || 0;
   const ok = window.confirm(
     `重考「${item.title}」会消耗 1 次机会（剩余 ${left} 次），确定吗？`
   );
   if (!ok) return;
+  state.retaking = true;
+  renderExamList();
   try {
-    await api("/api/exam/retake", postJson({
+    const data = await api("/api/exam/retake", postJson({
       course_index: item.course_index,
       exam_id: item.exam_id,
     }));
+    toast(data.message || "重考已复位，正在进入考试…", "ok");
     state.examLoaded = false;
-    toast("重考已就绪，正在进入考试…", "ok");
-    await loadExams(true);
+    // 复位成功就直接进考试，避免列表还是「待重考」时反复点重考
+    await openExam({ ...item, completed: false }, { skipConfirm: true });
   } catch (error) {
     toast(error.message, "error");
+  } finally {
+    state.retaking = false;
+    renderExamList();
   }
 }
 
-async function openExam(item) {
+async function openExam(item, options = {}) {
   if (state.examPaper || state.examStarting) {
     toast("请先完成当前考试", "warn");
     return;
@@ -870,7 +877,8 @@ async function openExam(item) {
     const captchaNote = cover.need_captcha
       ? "\n该考试需要人机验证，软件会尝试自动完成；如果失败会提示重试。"
       : "";
-    if (!window.confirm(`打开「${title}」会立即开始计时，确定进入考试吗？${captchaNote}`)) return;
+    if (!options.skipConfirm
+        && !window.confirm(`打开「${title}」会立即开始计时，确定进入考试吗？${captchaNote}`)) return;
     const data = await api("/api/exam/start", postJson({
       course_index: item.course_index,
       exam_id: item.exam_id,
@@ -888,6 +896,9 @@ async function openExam(item) {
 
 function startExamRunner(paper, item) {
   state.examPaper = paper;
+  if (paper.partial) {
+    toast("这是分页试卷：软件内只能读到第 1 页，整卷请在网页端完成", "warn");
+  }
   state.examAnswers = {};
   state.examCleared = new Set();
   restoreExamAnswers(paper);

@@ -585,6 +585,7 @@ def _exam_payload(paper: chaoxing.ExamPaper) -> dict:
         "fetched_at": paper.fetched_at,
         "attempt_id": paper.attempt_id,
         "deadline": paper.deadline or (paper.fetched_at + (paper.enc_remain_time or paper.remain_time)),
+        "partial": paper.partial,
         "saved": sorted(paper.saved_ids),
         "questions": [
             {

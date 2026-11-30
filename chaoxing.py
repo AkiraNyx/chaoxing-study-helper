@@ -362,6 +362,8 @@ class ExamPaper:
     attempt_id: str = field(default_factory=lambda: secrets.token_hex(8))
     deadline: float = 0.0
     finalized: bool = False
+    # 分页试卷只拿到第 1 页时为 True（服务端翻页接口对脚本请求返回无权限）
+    partial: bool = False
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
 
 
@@ -725,6 +727,8 @@ def parse_exam_cover(html: str) -> dict:
         "need_captcha": _truthy(_input_value(root, "captchaCheck")),
         "captcha_id": _input_value(root, "captchaCaptchaId") or _input_value(root, "captchaId"),
         "need_code": bool(needcode and needcode.group(1) != "0"),
+        # 重考封面里 var reset = true，开考 URL 必须带上 reset=true 才能生效
+        "reset": bool(re.search(r"var\s+reset\s*=\s*true", html or "", re.I)),
     }
 
 
@@ -957,6 +961,8 @@ class Client:
         self.imei = secrets.token_hex(16)
         # 测验卡片不带 isPassed 字段，完成状态要单独查；按 jobid 缓存，避免重复请求。
         self.work_completed: dict[str, bool] = {}
+        # 重考复位后要先用带 reset=true 的重考入口打开封面，开考才会生效
+        self.exam_retake_urls: dict[str, str] = {}
 
     # -- 基础 --------------------------------------------------------------
     def set_cookie_string(self, text: str) -> None:
@@ -1208,6 +1214,10 @@ class Client:
         return parse_exam_list(body, course)
 
     def exam_cover(self, course: Course, exam: Exam) -> dict:
+        retake = self.exam_retake_urls.get(exam.exam_id)
+        if retake:
+            code, body = self.request("GET", retake, headers=self._exam_headers())
+            return self._finish_cover(course, exam, body, code, {}, retake)
         if exam.entry_url:
             # 2026-11 起 task-exam 返回「访问异常（请升级学习通APP最新版本）」，
             # 列表项里的 android/mtaskmsgspecial 才是当前可用的考试入口。
@@ -1312,6 +1322,13 @@ class Client:
             raise ExamError(f"重考响应异常：{body[:120]}") from exc
         if not data.get("status"):
             raise ExamError(str(data.get("msg") or "重考失败"))
+        retake_url = (
+            f"{self.exam_api}/exam-ans/exam/phone/task-exam"
+            f"?courseId={course.course_id}&classId={course.clazz_id}"
+            f"&taskrefId={exam.exam_id}&examAnswerId={relation}"
+            f"&cpi={course.cpi}&ut=s&code=&reset=true&protocol_v=1#INNER"
+        )
+        self.exam_retake_urls[exam.exam_id] = retake_url
         return {"message": str(data.get("msg") or "重考成功"), "relation_id": relation}
 
     def _captcha_get(self, url: str, params: dict, referer: str = "") -> bytes:
@@ -1470,7 +1487,12 @@ class Client:
         }
         if code:
             params["code"] = code
-        headers = self._exam_headers()
+        if cover.get("reset"):
+            params["reset"] = "true"
+        # 手机 UA + 随机 imei 会被服务端当成旧版 App 拒掉（访问异常）；
+        # 网页端用的是浏览器 UA，imei 留空。
+        params["imei"] = ""
+        headers = {**self._exam_headers(), "User-Agent": USER_AGENT}
         if cover.get("referer"):
             headers["Referer"] = str(cover["referer"])
         status, body = self.request(
@@ -1487,6 +1509,8 @@ class Client:
                 raise ExamBlocked(error)
             raise ExamError(error)
         paper = self._paper_from_html(course, exam, cover, body)
+        total_match = re.search(r"(\d+)\s*/\s*(\d+)", re.sub(r"<[^>]+>", " ", body or ""))
+        total_hint = int(total_match.group(2)) if total_match else 0
         # 新版考试是「一页一题」，开考页只给第 1 题；逐页取到没有新题为止，
         # 这样软件里的考试界面才能像做题页一样一题一题翻。
         seen = {question.id for question in paper.questions}
@@ -1502,6 +1526,8 @@ class Client:
             for question in fresh:
                 seen.add(question.id)
             paper.questions.extend(fresh)
+        if total_hint > len(paper.questions):
+            paper.partial = True
         return paper
 
     def _paper_from_html(self, course: Course, exam: Exam, cover: dict, body: str,
@@ -1565,7 +1591,7 @@ class Client:
             "courseId": paper.course_id,
             "classId": paper.clazz_id,
             "source": 0,
-            "imei": self.imei,
+            "imei": "",
             "tId": paper.exam_id,
             "id": paper.relation_id,
             "p": 1,
@@ -1574,9 +1600,9 @@ class Client:
             "monitorStatus": 0,
             "monitorOp": -1,
         }
+        headers = {**self._exam_headers(), "User-Agent": USER_AGENT}
         code, body = self.request(
-            "GET", f"{self.exam_api}{EXAM_PAGE_PATH}", params=params,
-            headers=self._exam_headers())
+            "GET", f"{self.exam_api}{EXAM_PAGE_PATH}", params=params, headers=headers)
         if code != 200:
             raise ChaoxingError(f"试卷页请求失败（HTTP {code}）")
         if self._is_login_page(body):
@@ -1627,7 +1653,7 @@ class Client:
             fields["timeOver"] = "false"
         code, body = self.request(
             "POST", f"{self.exam_api}{EXAM_SAVE_PATH}", params=params, data=fields,
-            headers=self._exam_headers())
+            headers={**self._exam_headers(), "User-Agent": USER_AGENT})
         if code != 200:
             raise ChaoxingError(f"考试提交请求失败（HTTP {code}）")
         try:
