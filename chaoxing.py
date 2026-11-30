@@ -1276,19 +1276,30 @@ class Client:
         return parse_exam_result(body)
 
     def restart_exam(self, course: Course, exam: Exam) -> dict:
-        """调用 restartOp 复位一次重考，返回结果页给的重考入口。"""
-        result = self.exam_result(course, exam)
+        """调用 restartOp 复位一次重考。
+
+        「待重考」状态下入口页已经变成重考封面，结果页（带 bnt_retake 的那种）
+        取不到，所以拿不到重考 URL 时退回封面里的 testUserRelationId。
+        """
+        try:
+            result = self.exam_result(course, exam)
+        except (ChaoxingError, ExamError, OSError):
+            result = {}
         retake_url = str(result.get("retake_url") or "")
-        if not retake_url:
-            raise ExamError("没有找到重考入口（可能次数已用完）")
-        query = urllib.parse.parse_qs(urllib.parse.urlparse(retake_url).query)
-        def pick(key: str, default: str = "") -> str:
-            return (query.get(key) or [default])[0]
+        relation = ""
+        if retake_url:
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(retake_url).query)
+            relation = (query.get("examAnswerId") or query.get("id") or [""])[0]
+        if not relation:
+            cover = self.exam_cover(course, exam)
+            relation = str(cover.get("relation_id") or "")
+        if not relation:
+            raise ExamError("拿不到考试关系 ID，无法重考")
         params = {
-            "examId": pick("taskrefId") or exam.exam_id,
-            "examAnswerId": pick("examAnswerId") or pick("id"),
-            "courseId": pick("courseId") or course.course_id,
-            "classId": pick("classId") or course.clazz_id,
+            "examId": exam.exam_id,
+            "examAnswerId": relation,
+            "courseId": course.course_id,
+            "classId": course.clazz_id,
         }
         code, body = self.request(
             "GET", f"{self.exam_api}{EXAM_RETAKE_PATH}", params=params,
@@ -1301,7 +1312,7 @@ class Client:
             raise ExamError(f"重考响应异常：{body[:120]}") from exc
         if not data.get("status"):
             raise ExamError(str(data.get("msg") or "重考失败"))
-        return {"message": str(data.get("msg") or "重考成功"), "retake_url": retake_url}
+        return {"message": str(data.get("msg") or "重考成功"), "relation_id": relation}
 
     def _captcha_get(self, url: str, params: dict, referer: str = "") -> bytes:
         query = url + ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
