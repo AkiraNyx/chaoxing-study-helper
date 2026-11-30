@@ -807,10 +807,100 @@ function renderExamList() {
       }
       openExam(item);
     });
+    if (!item.completed) {
+      const auto = document.createElement("button");
+      auto.type = "button";
+      auto.className = "btn tiny ghost exam-auto";
+      auto.textContent = "自动";
+      auto.title = "内置浏览器自动作答并交卷（AI）";
+      auto.disabled = state.examAutoRunning || state.examStarting || state.retaking;
+      auto.addEventListener("click", (event) => {
+        event.stopPropagation();
+        startExamAuto(item);
+      });
+      row.appendChild(auto);
+    }
     row.appendChild(action);
     host.appendChild(row);
   });
   renderIcons();
+}
+
+let examAutoSince = 0;
+let examAutoTimer = null;
+
+function appendExamAutoLogs(logs) {
+  const host = $("#examAutoConsole");
+  if (!host) return;
+  const empty = $("#examAutoConsoleEmpty");
+  if (empty) empty.remove();
+  const fragment = document.createDocumentFragment();
+  logs.forEach((log) => {
+    const line = document.createElement("div");
+    line.className = `line ${log.level || "info"}`;
+    const time = document.createElement("span");
+    time.className = "t";
+    time.textContent = log.time || "";
+    const message = document.createElement("span");
+    message.className = "msg";
+    message.textContent = log.text || "";
+    line.append(time, message);
+    fragment.appendChild(line);
+  });
+  host.appendChild(fragment);
+  host.scrollTop = host.scrollHeight;
+}
+
+async function pollExamAuto() {
+  window.clearTimeout(examAutoTimer);
+  try {
+    const data = await api(`/api/exam/auto/status?since=${examAutoSince}`);
+    const logs = data.logs || [];
+    if (logs.length) {
+      examAutoSince = logs[logs.length - 1].seq;
+      appendExamAutoLogs(logs);
+    }
+    const percent = Math.max(0, Math.min(100, Number(data.percent) || 0));
+    $("#examPhase").textContent = data.running ? "自动作答" : "已结束";
+    $("#examPct").textContent = `${percent.toFixed(2)}%`;
+    $("#examProgressBar").style.width = `${percent}%`;
+    if (data.current) $("#examCurrent").textContent = data.current;
+    if (data.running) {
+      examAutoTimer = window.setTimeout(pollExamAuto, 800);
+      return;
+    }
+    state.examAutoRunning = false;
+    const summary = data.summary || {};
+    if (summary.message) {
+      toast(summary.message, summary.submitted ? "ok" : "warn");
+    }
+    state.examLoaded = false;
+    loadExams(true);
+  } catch {
+    examAutoTimer = window.setTimeout(pollExamAuto, 1500);
+  }
+}
+
+async function startExamAuto(item) {
+  if (state.examAutoRunning) return toast("自动考试正在运行", "warn");
+  const ok = window.confirm(
+    `自动考试会立刻对「${item.title}」开考（60 分钟计时），由 AI 在软件内置浏览器里作答并交卷。\n` +
+    "中途请勿关闭软件。确定开始吗？"
+  );
+  if (!ok) return;
+  try {
+    await api("/api/exam/auto", postJson({
+      course_index: item.course_index,
+      exam_id: item.exam_id,
+    }));
+    state.examAutoRunning = true;
+    examAutoSince = 0;
+    $("#examAutoConsole").innerHTML = "";
+    pollExamAuto();
+    toast("自动考试已启动", "info");
+  } catch (error) {
+    toast(error.message, "error");
+  }
 }
 
 async function restartExam(item) {

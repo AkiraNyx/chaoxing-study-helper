@@ -6,6 +6,10 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import shutil
+import socket
+import subprocess
+import tempfile
 import json
 import os
 import re
@@ -21,6 +25,11 @@ from typing import Optional
 
 import chaoxing
 import session_store
+
+try:  # 内置浏览器驱动考试需要 websocket-client；缺了就只影响自动考试
+    import websocket  # type: ignore
+except Exception:  # noqa: BLE001
+    websocket = None
 from ai_client import AIClient, AIError
 
 
@@ -136,6 +145,13 @@ class AppState:
         self.exam_cache = {}
         self.exam_papers: dict[str, chaoxing.ExamPaper] = {}
         self.exam_starting = False
+        self.exam_auto_running = False
+        self.exam_auto_stop = threading.Event()
+        self.exam_auto_logs: deque = deque(maxlen=1200)
+        self.exam_auto_seq = 0
+        self.exam_auto_percent = 0.0
+        self.exam_auto_current = ""
+        self.exam_auto_summary = None
 
     # -- 日志 / 状态 -------------------------------------------------------
     def add_quiz_log(self, level: str, text: str) -> None:
@@ -163,6 +179,33 @@ class AppState:
                 "current": self.quiz_current,
                 "summary": self.quiz_summary,
                 "logs": [item for item in self.quiz_logs if item["seq"] > since],
+            }
+
+    def add_exam_log(self, level: str, text: str) -> None:
+        with self.lock:
+            self.exam_auto_seq += 1
+            self.exam_auto_logs.append({
+                "seq": self.exam_auto_seq,
+                "level": level,
+                "text": text,
+                "time": time.strftime("%H:%M:%S"),
+            })
+
+    def set_exam_progress(self, percent: float, text: str = "") -> None:
+        with self.lock:
+            self.exam_auto_percent = round(max(0.0, min(100.0, float(percent))), 2)
+            if text:
+                self.exam_auto_current = text
+
+    def exam_auto_snapshot(self, since: int) -> dict:
+        with self.lock:
+            return {
+                "ok": True,
+                "running": self.exam_auto_running,
+                "percent": self.exam_auto_percent,
+                "current": self.exam_auto_current,
+                "summary": self.exam_auto_summary,
+                "logs": [item for item in self.exam_auto_logs if item["seq"] > since],
             }
 
     def add_scan_log(self, level: str, text: str) -> None:
@@ -276,11 +319,18 @@ class AppState:
             self.scan_result = None
             self.exam_cache.clear()
             self.exam_papers.clear()
+            self.exam_auto_running = False
+            self.exam_auto_stop.clear()
+            self.exam_auto_logs.clear()
+            self.exam_auto_seq = 0
+            self.exam_auto_percent = 0.0
+            self.exam_auto_current = ""
+            self.exam_auto_summary = None
 
     def task_active(self) -> bool:
         with self.lock:
             return bool(self.running or self.quiz_running or self.scan_running
-                        or self.exam_starting)
+                        or self.exam_starting or self.exam_auto_running)
 
     def snapshot(self, since: int) -> dict:
         with self.lock:
@@ -751,6 +801,261 @@ def _solve_quiz_item(client: chaoxing.Client, course: chaoxing.Course,
         "missing": missing,
         "message": message,
     }
+
+
+# ---------------------------------------------------------------------------
+# 自动考试：内置隐藏浏览器（Edge + CDP）驱动试卷，AI 作答后自动交卷
+# ---------------------------------------------------------------------------
+EDGE_PATHS = (
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+)
+
+EXAM_READ_JS = r"""
+(() => {
+  const w = document.querySelector('.questionWrap');
+  if (!w) return {missing: true, body: (document.body.innerText||'').slice(0,120)};
+  const qid = w.getAttribute('data');
+  const ans = w.querySelector('input[name="answer'+qid+'"]') || w.querySelector('input[name="answers'+qid+'"]');
+  const clock = (document.body.innerText||'').match(/([0-9]+)'\s*([0-9]+)"/);
+  return {
+    qid,
+    field: ans ? ans.getAttribute('name') : null,
+    head: (w.querySelector('.tit') || {}).innerText || '',
+    stem: ((w.querySelector('.tit') || w).innerText || '').slice(0, 400),
+    opts: [...w.querySelectorAll('.answerList')].map(el => ({
+      key: el.getAttribute('name'),
+      label: (el.querySelector('.No') || {}).textContent || '',
+      text: (el.querySelector('cc') || {}).textContent || el.innerText.trim()})),
+    total: (document.body.innerText.match(/(\d+)\/(\d+)/) || [])[0] || '',
+    clock: clock ? [clock[1], clock[2]] : null,
+  };
+})()
+"""
+
+
+def _edge_path() -> str:
+    for path in EDGE_PATHS:
+        if os.path.isfile(path):
+            return path
+    return shutil.which("msedge") or ""
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+class _CDP:
+    """极简 CDP 客户端：只需要 evaluate / navigate / setCookies。"""
+
+    def __init__(self, url: str):
+        self.ws = websocket.create_connection(url, timeout=40)
+        self.seq = 0
+
+    def call(self, method: str, **params):
+        self.seq += 1
+        self.ws.send(json.dumps({"id": self.seq, "method": method, "params": params}))
+        while True:
+            message = json.loads(self.ws.recv())
+            if message.get("id") == self.seq:
+                return message
+
+    def eval(self, expr: str):
+        result = self.call("Runtime.evaluate", expression=expr, returnByValue=True,
+                           awaitPromise=True)
+        body = result.get("result", {})
+        if body.get("exceptionDetails"):
+            return {"__error": str(body["exceptionDetails"])[:160]}
+        return body.get("result", {}).get("value")
+
+    def close(self) -> None:
+        try:
+            self.ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _wait_cdp(port: int, timeout: float = 30.0) -> str:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=2) as resp:
+                pages = json.loads(resp.read().decode("utf-8"))
+            for page in pages:
+                if page.get("type") == "page" and page.get("webSocketDebuggerUrl"):
+                    return page["webSocketDebuggerUrl"]
+        except (OSError, ValueError):
+            time.sleep(0.5)
+    return ""
+
+
+def _exam_answer_value(question, value: str) -> str:
+    kind = getattr(question, "type", "single")
+    if kind == "judgement":
+        text = str(value).strip().lower()
+        return "true" if text in {"true", "t", "1", "对", "正确", "是", "√"} else "false"
+    return "".join(ch for ch in str(value).upper() if ch.isalpha()) if kind == "multiple" else str(value)
+
+
+def _exam_auto_worker(client: chaoxing.Client, course: chaoxing.Course, exam: chaoxing.Exam,
+                      session_id: int) -> None:
+    state = STATE
+    summary: dict = {}
+    proc = None
+    cdp = None
+
+    def log(level: str, text: str) -> None:
+        if _session_is_current(session_id, client):
+            state.add_exam_log(level, text)
+
+    try:
+        if websocket is None:
+            raise RuntimeError("缺少 websocket-client，无法驱动内置浏览器")
+        edge = _edge_path()
+        if not edge:
+            raise RuntimeError("没有找到 Microsoft Edge")
+        port = _free_port()
+        profile = os.path.join(tempfile.gettempdir(), f"dsh-exam-{port}")
+        log("info", f"启动内置浏览器（端口 {port}）")
+        proc = subprocess.Popen(
+            [edge, "--headless=new", f"--remote-debugging-port={port}",
+             f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
+             "--disable-gpu", "about:blank"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        ws_url = _wait_cdp(port)
+        if not ws_url:
+            raise RuntimeError("浏览器没有就绪")
+        cdp = _CDP(ws_url)
+        cdp.call("Network.enable")
+        cdp.call("Page.enable")
+        cdp.call("Network.setCookies", cookies=[
+            {"name": item.name, "value": item.value,
+             "domain": item.domain or ".chaoxing.com", "path": item.path or "/",
+             "secure": bool(item.secure)} for item in client.jar])
+
+        state.set_exam_progress(3, "打开考试")
+        log("info", "打开考试入口")
+        cdp.call("Page.navigate", url=exam.entry_url)
+        time.sleep(7)
+        cover = cdp.eval("""(() => { const v=(id)=>(document.querySelector('#'+id)||{}).value||'';
+          return {rel:v('testUserRelationId'), cap:v('captchaCaptchaId'),
+                  chk:v('captchaCheck'), body:(document.body.innerText||'').slice(0,80)}; })()""")
+        if not isinstance(cover, dict) or not cover.get("rel"):
+            raise RuntimeError(f"考试入口没有拿到关系 ID：{cover}")
+        relation = cover["rel"]
+        log("ok", f"考试封面就绪（relation={relation}）")
+
+        token = ""
+        if str(cover.get("chk")) == "1":
+            state.set_exam_progress(6, "人机验证")
+            log("info", "尝试自动完成滑块验证")
+            token = client.solve_exam_captcha({
+                "captcha_id": cover.get("cap") or "", "need_captcha": True,
+                "referer": exam.entry_url, "title": exam.title,
+                "relation_id": relation, "need_face": False, "need_code": False,
+                "monitor_enc": "",
+            })
+            log("ok", "人机验证已通过")
+
+        start_url = (f"{client.exam_api}{chaoxing.EXAM_START_PATH}"
+                     f"?courseId={course.course_id}&classId={course.clazz_id}"
+                     f"&examId={exam.exam_id}&source=0&examAnswerId={relation}"
+                     f"&cpi={course.cpi}&keyboardDisplayRequiresUserAction=1"
+                     f"&captchavalidate={token}&jt=0&_v={time.time():.16f}#INNER")
+        state.set_exam_progress(9, "进入试卷")
+        log("info", "进入试卷")
+        cdp.call("Page.navigate", url=start_url)
+        time.sleep(9)
+
+        ai = ai_from_config()
+        if ai is None:
+            raise RuntimeError("请先在 AI 接口页保存 API Key")
+        answered = 0
+        total = 0
+        while answered < 120:
+            info = cdp.eval(EXAM_READ_JS)
+            if not isinstance(info, dict) or info.get("missing"):
+                raise RuntimeError(f"页面没有题目：{info}")
+            total = total or (int(info["total"].split("/")[1]) if "/" in (info["total"] or "") else 0)
+            if info["total"]:
+                try:
+                    answered_now, total_now = info["total"].split("/")
+                    state.set_exam_progress(10 + int(answered_now) / max(1, int(total_now)) * 80,
+                                            f"作答 {answered_now}/{total_now}")
+                except ValueError:
+                    pass
+            question = SimpleNamespace(
+                id=info["qid"], type="multiple" if "多选" in info["head"] else
+                "judgement" if "判断" in info["head"] else
+                "completion" if ("填空" in info["head"] or "简答" in info["head"]) else "single",
+                title=re.sub(r"\s+", " ", info["stem"])[:220],
+                options=[f"{o['label']}. {o['text']}" for o in info["opts"]],
+            )
+            value = ""
+            if question.type != "completion":
+                try:
+                    value = _ask_question(ai, question)
+                except AIError as exc:
+                    log("warn", f"AI 作答失败：{exc}")
+            if info.get("field"):
+                cdp.eval(f"""(() => {{ const el=document.querySelector('input[name="{info['field']}"]');
+                  if (el) el.value = {json.dumps(_exam_answer_value(question, value))}; return !!el; }})()""")
+            answered += 1
+            log("dim", f"[{info['total']}] {question.type} → {value or '未作答'}")
+            if "/" in (info["total"] or ""):
+                left, right = info["total"].split("/")
+                if left == right:
+                    clock = info.get("clock") or []
+                    if len(clock) == 2:
+                        remain = int(clock[0]) * 60 + int(clock[1])
+                        if remain > 49 * 60:
+                            wait = remain - 49 * 60 + 20
+                            log("info", f"等待 {wait} 秒满足「开考 10 分钟内不允许交卷」")
+                            state.set_exam_progress(92, "等待交卷窗口")
+                            time.sleep(wait)
+                    log("info", "交卷")
+                    cdp.eval("submitForm(false, function(){}, true); 'ok'")
+                    time.sleep(3)
+                    cdp.eval("""(() => { const el=document.querySelector('.msg-content-ok');
+                      if (el) el.click(); return !!el; })()""")
+                    time.sleep(8)
+                    text = cdp.eval("document.body.innerText.slice(0,200)") or ""
+                    log("ok", f"交卷结果：{text[:80]}")
+                    summary = {"submitted": True, "message": text[:120]}
+                    break
+            cdp.eval("document.querySelector('#nextQuestion').click(); 'ok'")
+            moved = False
+            for _ in range(60):
+                time.sleep(0.35)
+                nxt = cdp.eval(EXAM_READ_JS)
+                if isinstance(nxt, dict) and nxt.get("qid") and nxt.get("qid") != info.get("qid"):
+                    moved = True
+                    break
+            if not moved:
+                raise RuntimeError("翻页超时")
+        state.set_exam_progress(100, "已完成")
+        log("ok", f"自动考试结束，共处理 {answered} 题")
+    except Exception as exc:  # noqa: BLE001
+        log("error", f"{type(exc).__name__}: {exc}")
+        state.set_exam_progress(100, "失败")
+        summary = {"submitted": False, "message": str(exc)}
+    finally:
+        if cdp is not None:
+            cdp.close()
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        with state.lock:
+            if state.session_id == session_id:
+                state.exam_auto_running = False
+                state.exam_auto_summary = summary
+                state.exam_cache.pop(_course_key(course), None)
 
 
 def _quiz_solve_all_worker(client: chaoxing.Client,
@@ -1710,6 +2015,64 @@ class Handler(BaseHTTPRequestHandler):
                 "count": len(quiz.questions),
                 "missing": missing,
             })
+
+        if route == "/api/exam/auto":
+            client = self._require_client()
+            with STATE.lock:
+                if STATE.task_active():
+                    return self._error("有任务在运行，请先停止", 409)
+                courses = list(STATE.courses)
+            try:
+                index = int(payload.get("course_index"))
+                course = courses[index]
+            except (TypeError, ValueError, IndexError):
+                return self._error("课程索引无效，请刷新考试列表", 400)
+            exam_id = str(payload.get("exam_id") or "")
+            try:
+                exam = _find_exam(client, course, exam_id)
+            except chaoxing.NotLoggedIn:
+                raise
+            except (chaoxing.ChaoxingError, chaoxing.ExamError, OSError) as exc:
+                return self._error(str(exc), 400)
+            if "已完成" in exam.status and "待重考" not in exam.status:
+                return self._error("该考试已完成，先点「重考」再用自动考试", 400)
+            if websocket is None:
+                return self._error("缺少 websocket-client 依赖", 400)
+            if not _edge_path():
+                return self._error("没有找到 Microsoft Edge", 400)
+            if ai_from_config() is None:
+                return self._error("请先在 AI 接口页保存 API Key", 400)
+            with STATE.lock:
+                if STATE.client is not client:
+                    return self._error("会话已切换，请重试", 409)
+                session_id = STATE.session_id
+                STATE.exam_auto_running = True
+                STATE.exam_auto_stop.clear()
+                STATE.exam_auto_logs.clear()
+                STATE.exam_auto_seq = 0
+                STATE.exam_auto_percent = 0
+                STATE.exam_auto_current = "准备"
+                STATE.exam_auto_summary = None
+                STATE.exam_cache.pop(_course_key(course), None)
+            threading.Thread(
+                target=_exam_auto_worker,
+                args=(client, course, exam, session_id),
+                daemon=True,
+                name="exam-auto",
+            ).start()
+            return self._json({"ok": True})
+
+        if route == "/api/exam/auto/status":
+            try:
+                since = int((query.get("since") or ["0"])[0])
+            except ValueError:
+                since = 0
+            return self._json(STATE.exam_auto_snapshot(since))
+
+        if route == "/api/exam/auto/stop":
+            with STATE.lock:
+                STATE.exam_auto_stop.set()
+            return self._json({"ok": True})
 
         if route == "/api/exam/retake":
             client = self._require_client()
