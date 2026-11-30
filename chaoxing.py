@@ -1475,7 +1475,23 @@ class Client:
             if "人脸" in error:
                 raise ExamBlocked(error)
             raise ExamError(error)
-        return self._paper_from_html(course, exam, cover, body)
+        paper = self._paper_from_html(course, exam, cover, body)
+        # 新版考试是「一页一题」，开考页只给第 1 题；逐页取到没有新题为止，
+        # 这样软件里的考试界面才能像做题页一样一题一题翻。
+        seen = {question.id for question in paper.questions}
+        for offset in range(1, 200):
+            try:
+                page = self._exam_page(paper, offset)
+            except (ChaoxingError, ExamError):
+                break
+            _form, extra = parse_exam_questions(page)
+            fresh = [question for question in extra if question.id not in seen]
+            if not fresh:
+                break
+            for question in fresh:
+                seen.add(question.id)
+            paper.questions.extend(fresh)
+        return paper
 
     def _paper_from_html(self, course: Course, exam: Exam, cover: dict, body: str,
                          enc: str = "") -> ExamPaper:
