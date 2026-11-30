@@ -364,6 +364,8 @@ class ExamPaper:
     finalized: bool = False
     # 分页试卷只拿到第 1 页时为 True（服务端翻页接口对脚本请求返回无权限）
     partial: bool = False
+    # 开考后跳转到的试卷页 URL（带 enc/tag 等参数），翻页就是在它上面改 start
+    page_url: str = ""
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
 
 
@@ -996,6 +998,21 @@ class Client:
             "passport2.chaoxing.com", "用户登录", "请输入密码", "登录超时", "请先登录",
         ))
 
+    def request_final(self, url: str, headers: Optional[dict] = None,
+                      timeout: Optional[int] = None) -> tuple[int, str, str]:
+        """GET 并跟随跳转，额外返回最终 URL（考试页的 enc 等参数就在最终 URL 上）。"""
+        merged = {
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+        }
+        if headers:
+            merged.update(headers)
+        req = urllib.request.Request(url, headers=merged, method="GET")
+        resp = self.opener.open(req, timeout=timeout or self.timeout)
+        raw = resp.read()
+        return resp.getcode() or 200, raw.decode("utf-8", "replace"), resp.geturl()
+
     def request_raw(self, method: str, url: str, params: Optional[dict] = None,
                     data: Optional[dict] = None, headers: Optional[dict] = None,
                     timeout: Optional[int] = None) -> tuple[int, bytes]:
@@ -1495,8 +1512,9 @@ class Client:
         headers = {**self._exam_headers(), "User-Agent": USER_AGENT}
         if cover.get("referer"):
             headers["Referer"] = str(cover["referer"])
-        status, body = self.request(
-            "GET", f"{self.exam_api}{EXAM_START_PATH}", params=params, headers=headers)
+        query = urllib.parse.urlencode(params)
+        start_url = f"{self.exam_api}{EXAM_START_PATH}?{query}"
+        status, body, final_url = self.request_final(start_url, headers=headers)
         if self._is_login_page(body):
             raise NotLoggedIn("登录已失效，请重新登录")
         error = _exam_error_text(body)
@@ -1509,6 +1527,7 @@ class Client:
                 raise ExamBlocked(error)
             raise ExamError(error)
         paper = self._paper_from_html(course, exam, cover, body)
+        paper.page_url = final_url
         total_match = re.search(r"(\d+)\s*/\s*(\d+)", re.sub(r"<[^>]+>", " ", body or ""))
         total_hint = int(total_match.group(2)) if total_match else 0
         # 新版考试是「一页一题」，开考页只给第 1 题；逐页取到没有新题为止，
@@ -1586,6 +1605,20 @@ class Client:
 
     # -- 考试：网页端协议（2026-11 起手机 App 接口会返回「访问异常」） ----------
     def _exam_page(self, paper: ExamPaper, start: int) -> str:
+        if paper.page_url:
+            base = paper.page_url
+            parsed = urllib.parse.urlparse(base)
+            query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            query["start"] = [str(start)]
+            query["preViewToEdit"] = ["true"]
+            url = urllib.parse.urlunparse(parsed._replace(
+                query=urllib.parse.urlencode(query, doseq=True)))
+            headers = {**self._exam_headers(), "User-Agent": USER_AGENT,
+                       "Referer": base}
+            code, body = self.request("GET", url, headers=headers)
+            if code == 200 and body.count("questionWrap"):
+                return body
+            raise ExamError("试卷翻页被拒（无权限）")
         params = {
             "keyboardDisplayRequiresUserAction": 1,
             "courseId": paper.course_id,
