@@ -693,6 +693,26 @@ def parse_exam_list(html: str, course: Course) -> list[Exam]:
     return exams
 
 
+def parse_exam_result(html: str) -> dict:
+    """解析考试结果页：成绩、重考次数、重考入口。"""
+    text = re.sub(r"<[^>]+>", " ", html or "")
+    text = re.sub(r"\s+", " ", text)
+    score = re.search(r"本次成绩\s*([0-9.]+)\s*分", text)
+    final = re.search(r"最终成绩\s*([0-9.]+)\s*分", text)
+    allowed = re.search(r"允许重考\s*([0-9]+)\s*次", text)
+    used = re.search(r"已重考\s*([0-9]+)\s*次", text)
+    retake = re.search(r'class="bnt_retake"[^>]*data="([^"]+)"', html or "")
+    if not retake:
+        retake = re.search(r'data="([^"]+)"[^>]*class="bnt_retake"', html or "")
+    return {
+        "score": float(score.group(1)) if score else None,
+        "final_score": float(final.group(1)) if final else None,
+        "retake_allowed": int(allowed.group(1)) if allowed else 0,
+        "retake_used": int(used.group(1)) if used else 0,
+        "retake_url": retake.group(1) if retake else "",
+    }
+
+
 def parse_exam_cover(html: str) -> dict:
     root = parse_html(html)
     title_el = root.find("span", "overHidden2")
@@ -1241,6 +1261,48 @@ class Client:
         cover["referer"] = url
         return cover
 
+    def exam_result(self, course: Course, exam: Exam) -> dict:
+        """已完成考试的详情：成绩 + 重考次数 + 重考入口。"""
+        if not exam.entry_url:
+            return {}
+        url = exam.entry_url
+        if url.startswith("//"):
+            url = "https:" + url
+        elif url.startswith("/"):
+            url = self.exam_api + url
+        code, body = self.request("GET", url, headers=self._exam_headers())
+        if code != 200:
+            return {}
+        return parse_exam_result(body)
+
+    def restart_exam(self, course: Course, exam: Exam) -> dict:
+        """调用 restartOp 复位一次重考，返回结果页给的重考入口。"""
+        result = self.exam_result(course, exam)
+        retake_url = str(result.get("retake_url") or "")
+        if not retake_url:
+            raise ExamError("没有找到重考入口（可能次数已用完）")
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(retake_url).query)
+        def pick(key: str, default: str = "") -> str:
+            return (query.get(key) or [default])[0]
+        params = {
+            "examId": pick("taskrefId") or exam.exam_id,
+            "examAnswerId": pick("examAnswerId") or pick("id"),
+            "courseId": pick("courseId") or course.course_id,
+            "classId": pick("classId") or course.clazz_id,
+        }
+        code, body = self.request(
+            "GET", f"{self.exam_api}{EXAM_RETAKE_PATH}", params=params,
+            headers=self._exam_headers())
+        if code != 200:
+            raise ChaoxingError(f"重考请求失败（HTTP {code}）")
+        try:
+            data = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise ExamError(f"重考响应异常：{body[:120]}") from exc
+        if not data.get("status"):
+            raise ExamError(str(data.get("msg") or "重考失败"))
+        return {"message": str(data.get("msg") or "重考成功"), "retake_url": retake_url}
+
     def _captcha_get(self, url: str, params: dict, referer: str = "") -> bytes:
         query = url + ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
         headers = {
@@ -1624,7 +1686,13 @@ class Client:
                 raise ExamError("考试已交卷")
             html = self._exam_page(paper, index)
             fields = self._exam_form(html)
-            fields[f"answer{question.id}"] = self._exam_answer_value(question, raw)
+            # 多选题用的是 answers{qid}（复数），单选/判断/填空是 answer{qid}；
+            # 写错字段服务端直接忽略，交卷时就变成「未答」。
+            wanted = [f"answers{question.id}", f"answer{question.id}"]
+            field = next((name for name in wanted if name in fields), None)
+            if field is None:
+                field = wanted[0] if question.type == "multiple" else wanted[1]
+            fields[field] = self._exam_answer_value(question, raw)
             result = self._exam_post(paper, fields, temp_save=True)
             paper.saved_ids.add(question.id)
             return {"saved": True, "status": result.get("status")}

@@ -89,7 +89,7 @@ def main() -> None:
         assert submits[0]["answer9001"] == "A", submits[0]
         assert submits[2]["answer9003"] == "true", submits[2]
         assert submits[3]["answer9004"] == "答案一,答案二", submits[3]
-        assert submits[1].get("answer9002") == "AC", submits[1]
+        assert submits[1].get("answers9002") == "AC", submits[1]
         assert submits[-1]["tempSave"] == "false", submits[-1]
         assert mock_chaoxing.Handler.exam_final is not None
 

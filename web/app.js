@@ -308,8 +308,13 @@ async function pollQuiz() {
       appendQuizLogs(data.logs);
     }
     setQuizProgress(data.percent, data.current);
-    const stopButton = $("#quizSolveStop");
-    if (stopButton) stopButton.hidden = !data.running;
+    state.quizRunning = Boolean(data.running);
+    const batchButton = $("#quizSolveAll");
+    if (batchButton) {
+      batchButton.textContent = state.quizRunning ? "停止作答" : "批量 AI 作答";
+      batchButton.classList.toggle("danger", state.quizRunning);
+      batchButton.classList.toggle("ghost", !state.quizRunning);
+    }
     if (data.running) {
       quizWasRunning = true;
       quizPollTimer = window.setTimeout(pollQuiz, 600);
@@ -552,7 +557,16 @@ function quizStep(delta) {
   renderQuizQuestion();
 }
 
-async function startQuizSolveAll() {
+async function toggleQuizSolveAll() {
+  if (state.quizRunning) {
+    try {
+      await api("/api/quiz/stop", postJson({}));
+      toast("已请求停止批量作答", "warn");
+    } catch (error) {
+      toast(error.message, "error");
+    }
+    return;
+  }
   if (!state.selected.size) return toast("先在「刷课」页勾选课程", "warn");
   const pending = (state.quizItems || []).filter((item) => !item.passed).length;
   if (!pending) return toast("没有待作答的章节测验", "warn");
@@ -573,15 +587,6 @@ async function startQuizSolveAll() {
     toast(error.message, "error");
   } finally {
     button.disabled = false;
-  }
-}
-
-async function stopQuizSolveAll() {
-  try {
-    await api("/api/quiz/stop", postJson({}));
-    toast("已请求停止批量作答", "warn");
-  } catch (error) {
-    toast(error.message, "error");
   }
 }
 
@@ -752,20 +757,43 @@ function renderExamList() {
     const pill = document.createElement("span");
     pill.className = "pill";
     pill.textContent = item.status || (item.completed ? "已完成" : "未交");
+    if (item.completed && (item.score !== null && item.score !== undefined)) {
+      const score = document.createElement("span");
+      score.className = "exam-score";
+      score.textContent = `本次 ${item.score} 分`;
+      score.title = item.final_score !== null && item.final_score !== undefined
+        ? `最终成绩 ${item.final_score} 分` : "";
+      row.append(dot, name, score, expire, pill);
+    } else {
+      row.append(dot, name, expire, pill);
+    }
+    if (item.completed && item.retake_allowed) {
+      const retake = document.createElement("span");
+      retake.className = "exam-retake";
+      retake.textContent = `重考 ${item.retake_used || 0}/${item.retake_allowed}`;
+      row.appendChild(retake);
+    }
     const action = document.createElement("button");
     action.type = "button";
     action.className = "btn tiny ghost quiz-solve";
     const active = state.examPaper && state.examPaper.exam_id === item.exam_id;
-    action.textContent = item.completed ? "已完成" : active ? "继续" : "开始";
-    action.disabled = item.completed || state.examStarting
-      || Boolean(state.examPaper && !active);
-    action.title = item.completed
-      ? "该考试已完成"
-      : state.examPaper && !active
-        ? "请先完成当前考试"
-        : "";
+    const canRetake = item.completed && (item.retake_left || 0) > 0;
+    action.textContent = canRetake ? "重考" : item.completed ? "已完成" : active ? "继续" : "开始";
+    action.disabled = state.examStarting || Boolean(state.examPaper && !active)
+      || (item.completed && !canRetake);
+    action.title = canRetake
+      ? `可重考 ${item.retake_left} 次`
+      : item.completed
+        ? "该考试已完成，且没有剩余重考次数"
+        : state.examPaper && !active
+          ? "请先完成当前考试"
+          : "";
     action.addEventListener("click", (event) => {
       event.stopPropagation();
+      if (canRetake) {
+        restartExam(item);
+        return;
+      }
       if (item.completed) return;
       if (state.examPaper) {
         if (state.examPaper.exam_id === item.exam_id) resumeExamRunner();
@@ -774,10 +802,29 @@ function renderExamList() {
       }
       openExam(item);
     });
-    row.append(dot, name, expire, pill, action);
+    row.appendChild(action);
     host.appendChild(row);
   });
   renderIcons();
+}
+
+async function restartExam(item) {
+  const left = item.retake_left || 0;
+  const ok = window.confirm(
+    `重考「${item.title}」会消耗 1 次机会（剩余 ${left} 次），确定吗？`
+  );
+  if (!ok) return;
+  try {
+    await api("/api/exam/retake", postJson({
+      course_index: item.course_index,
+      exam_id: item.exam_id,
+    }));
+    state.examLoaded = false;
+    toast("重考已就绪，正在进入考试…", "ok");
+    await loadExams(true);
+  } catch (error) {
+    toast(error.message, "error");
+  }
 }
 
 async function openExam(item) {
@@ -2582,8 +2629,7 @@ function bindUi() {
   $("#quizPrev").addEventListener("click", () => quizStep(-1));
   $("#quizNext").addEventListener("click", () => quizStep(1));
   $("#quizAi").addEventListener("click", aiFillQuestion);
-  $("#quizSolveAll").addEventListener("click", startQuizSolveAll);
-  $("#quizSolveStop").addEventListener("click", stopQuizSolveAll);
+  $("#quizSolveAll").addEventListener("click", toggleQuizSolveAll);
   $("#examAiAll").addEventListener("click", aiFillExamAll);
   $("#quizSubmit").addEventListener("click", submitQuizView);
 

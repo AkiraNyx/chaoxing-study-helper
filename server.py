@@ -1301,7 +1301,7 @@ class Handler(BaseHTTPRequestHandler):
                     with STATE.lock:
                         STATE.exam_cache[key] = (time.time(), exams)
                 for exam in exams:
-                    items.append({
+                    item = {
                         "course": course.title,
                         "course_index": index,
                         "exam_id": exam.exam_id,
@@ -1309,7 +1309,20 @@ class Handler(BaseHTTPRequestHandler):
                         "status": exam.status,
                         "expire": exam.expire,
                         "completed": "已完成" in exam.status,
-                    })
+                    }
+                    if item["completed"]:
+                        # 已完成的考试才有成绩和重考次数，顺手从结果页带出来
+                        try:
+                            result = client.exam_result(course, exam)
+                        except (chaoxing.ChaoxingError, OSError):
+                            result = {}
+                        item["score"] = result.get("score")
+                        item["final_score"] = result.get("final_score")
+                        item["retake_allowed"] = result.get("retake_allowed") or 0
+                        item["retake_used"] = result.get("retake_used") or 0
+                        item["retake_left"] = max(
+                            0, item["retake_allowed"] - item["retake_used"])
+                    items.append(item)
             items.sort(key=lambda item: (item["completed"], item["course"], item["title"]))
             return self._json({"ok": True, "exams": items, "errors": errors})
 
@@ -1689,6 +1702,30 @@ class Handler(BaseHTTPRequestHandler):
                 "count": len(quiz.questions),
                 "missing": missing,
             })
+
+        if route == "/api/exam/retake":
+            client = self._require_client()
+            with STATE.lock:
+                if STATE.task_active():
+                    return self._error("有任务在运行，请先停止", 409)
+                courses = list(STATE.courses)
+            try:
+                index = int(payload.get("course_index"))
+                course = courses[index]
+            except (TypeError, ValueError, IndexError):
+                return self._error("课程索引无效，请刷新考试列表", 400)
+            exam_id = str(payload.get("exam_id") or "")
+            try:
+                exam = _find_exam(client, course, exam_id)
+                result = client.restart_exam(course, exam)
+            except chaoxing.NotLoggedIn:
+                raise
+            except (chaoxing.ChaoxingError, chaoxing.ExamError, OSError) as exc:
+                return self._error(str(exc), 400)
+            with STATE.lock:
+                STATE.exam_cache.pop(_course_key(course), None)
+                STATE.exam_papers.pop(exam_id, None)
+            return self._json({"ok": True, **result})
 
         if route == "/api/exam/start":
             client = self._require_client()
