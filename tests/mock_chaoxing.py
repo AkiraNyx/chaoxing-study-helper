@@ -224,6 +224,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/exam-ans/exam/phone/preview":
             return self._send(200, EXAM_PREVIEW_HTML)
 
+        # 新版开考流程：GET /exam/phone/start 302 到试卷页
+        if path == "/exam-ans/exam/phone/task":
+            return self._send(200, EXAM_PREVIEW_HTML)
+
+        # 网页版逐题取卷
+        if path == "/exam-ans/exam/test/reVersionTestStartNew":
+            return self._send(200, EXAM_PREVIEW_HTML)
+
+        if path == "/exam-ans/exam/phone/restartOp":
+            return self._json({"status": True, "msg": "重考成功！"})
+
         return self._send(404, "not found")
 
     def do_POST(self) -> None:  # noqa: N802
@@ -258,7 +269,9 @@ class Handler(BaseHTTPRequestHandler):
                 ).items()
             })
             Handler.exam_submits.append(form)
-            if not form.get("pos") or not form.get("value") or not form.get("_edt"):
+            # 新网页协议带 testPaperId/tempSave，没有手机端的签名参数
+            web_flow = bool(form.get("testPaperId") and form.get("tempSave") is not None)
+            if not web_flow and (not form.get("pos") or not form.get("value") or not form.get("_edt")):
                 return self._json({"status": "fail", "msg": "缺少签名参数"})
             if form.get("tempSave") == "true":
                 return self._json({

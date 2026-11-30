@@ -238,7 +238,11 @@
                     <h2>章节测验</h2>
                     <p class="muted">点「作答」开始；可以手动答题，也可以让 AI 填当前题</p>
                   </div>
-                  <button class="btn ghost" id="quizRefresh" type="button">刷新测验</button>
+                  <div class="head-tools">
+                    <button class="btn ghost" id="quizSolveStop" type="button" hidden>停止作答</button>
+                    <button class="btn primary" id="quizSolveAll" type="button">批量 AI 作答</button>
+                    <button class="btn ghost" id="quizRefresh" type="button">刷新测验</button>
+                  </div>
                 </div>
                 <div class="quiz-scan" id="quizScan" hidden>
                   <div class="progress-top"><span>扫描题目</span><b id="quizScanPct">0.00%</b></div>
@@ -355,6 +359,7 @@
                 <div class="quiz-dialog-actions">
                   <button class="btn ghost" id="examPrev" type="button">上一题</button>
                   <button class="btn ghost" id="examAi" type="button">AI 填这题</button>
+                  <button class="btn ghost" id="examAiAll" type="button">AI 答全部</button>
                   <button class="btn ghost" id="examNext" type="button">下一题</button>
                   <button class="btn primary" id="examSubmit" type="button">交卷</button>
                 </div>

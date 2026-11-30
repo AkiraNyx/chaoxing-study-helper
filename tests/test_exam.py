@@ -87,12 +87,10 @@ def main() -> None:
         submits = mock_chaoxing.Handler.exam_submits
         assert len(submits) == 5, submits
         assert submits[0]["answer9001"] == "A", submits[0]
-        assert submits[1]["answers9002"] == "AC", submits[1]
         assert submits[2]["answer9003"] == "true", submits[2]
-        assert submits[3]["answer90041"] == "答案一", submits[3]
-        assert submits[3]["blankNum9004"] == "1,2,", submits[3]
+        assert submits[3]["answer9004"] == "答案一,答案二", submits[3]
+        assert submits[1].get("answer9002") == "AC", submits[1]
         assert submits[-1]["tempSave"] == "false", submits[-1]
-        assert submits[-1]["enc"] == "enc-next", submits[-1]
         assert mock_chaoxing.Handler.exam_final is not None
 
         # 5. 服务端 API：列表 / 封面 / 开始 / 交卷

@@ -120,7 +120,8 @@ class AppState:
         self.quiz_cache = {}
         self.quiz_done: set[str] = set()
         self.quiz_running = False
-        self.quiz_logs: deque = deque(maxlen=800)
+        self.quiz_stop = threading.Event()
+        self.quiz_logs: deque = deque(maxlen=2000)
         self.quiz_seq = 0
         self.quiz_percent = 0.0
         self.quiz_current = ""
@@ -261,6 +262,7 @@ class AppState:
             self.quiz_cache.clear()
             self.quiz_done.clear()
             self.quiz_running = False
+            self.quiz_stop.clear()
             self.quiz_logs.clear()
             self.quiz_seq = 0
             self.quiz_percent = 0.0
@@ -708,6 +710,143 @@ def _quiz_worker(client: chaoxing.Client, course: chaoxing.Course, point_id: str
                 state.quiz_running = False
                 state.quiz_summary = summary
                 state.quiz_cache.pop(_course_key(course), None)
+
+
+def _solve_quiz_item(client: chaoxing.Client, course: chaoxing.Course,
+                     points: list[chaoxing.Point], item: dict, ai: AIClient,
+                     log) -> dict:
+    """把一个章节测验做完：取题 → AI 逐题作答 → 交卷。返回统计。"""
+    point = next((entry for entry in points if entry.id == str(item.get("point_id"))), None)
+    if point is None:
+        raise chaoxing.ChaoxingError("章节已变化，请重新扫描")
+    log("dim", "   读取任务点")
+    jobs, info = client.get_jobs(course, point)
+    job = next((entry for entry in jobs if entry.jobid == str(item.get("jobid"))), None)
+    if job is None:
+        raise chaoxing.ChaoxingError("测验已变化，请重新扫描")
+    if job.is_passed:
+        return {"submitted": True, "saved": False, "count": 0, "missing": 0,
+                "message": "已交卷", "skipped": True}
+    quiz = client.get_quiz(course, job, info)
+    if quiz.encrypted:
+        log("dim", "   字体加密：" + ("已解码" if quiz.decoded else "解码失败，题目可能乱码"))
+    total = len(quiz.questions)
+    log("info", f"   {total} 道题，AI 作答")
+    answers: dict[str, str] = {}
+    for index, question in enumerate(quiz.questions, start=1):
+        try:
+            answers[question.id] = _ask_question(ai, question)
+        except AIError as exc:
+            log("error", f"   第 {index} 题 AI 失败：{exc}")
+            answers[question.id] = ""
+        log("dim", f"   {index}/{total} {question.title[:34]} → {answers[question.id] or '未作答'}")
+    missing = sum(1 for question in quiz.questions if not answers.get(question.id))
+    save_only = missing > 0
+    ok, message = client.submit_quiz(quiz, answers, save_only=save_only)
+    return {
+        "submitted": bool(ok and not save_only),
+        "saved": bool(ok and save_only),
+        "count": total,
+        "missing": missing,
+        "message": message,
+    }
+
+
+def _quiz_solve_all_worker(client: chaoxing.Client,
+                           entries: list[tuple[int, chaoxing.Course]],
+                           ai: AIClient, session_id: int, limit: int = 0) -> None:
+    """把选中课程里所有未完成的章节测验逐个做完。"""
+    state = STATE
+    solved = failed = skipped = 0
+    total = 0
+    stopped = False
+    summary: dict = {}
+
+    def log(level: str, text: str) -> None:
+        if _session_is_current(session_id, client):
+            state.add_quiz_log(level, text)
+
+    try:
+        items: list[dict] = []
+        courses_by_index: dict[int, chaoxing.Course] = {}
+        for course_index, course in entries:
+            courses_by_index[course_index] = course
+            cached = state.quiz_cache.get(_course_key(course))
+            if cached:
+                log("dim", f"{course.title}：使用已扫描的测验列表")
+                items.extend({**item, "course_index": course_index} for item in cached[1])
+                continue
+            log("info", f"扫描 {course.title} 的章节测验…")
+            scanned = _scan_course_quizzes(client, course, course_index, log=log)
+            with state.lock:
+                state.quiz_cache[_course_key(course)] = (time.time(), scanned)
+            items.extend(scanned)
+
+        pending = [item for item in items if not item.get("passed")]
+        if limit > 0:
+            pending = pending[:limit]
+        total = len(pending)
+        if not total:
+            log("ok", "没有待作答的章节测验")
+            summary = {"batch": True, "solved": 0, "failed": 0, "skipped": 0,
+                       "count": 0, "stopped": False}
+            return
+        log("info", f"待作答 {total} 个章节测验")
+
+        points_cache: dict[int, list[chaoxing.Point]] = {}
+        for position, item in enumerate(pending, start=1):
+            if state.quiz_stop.is_set():
+                stopped = True
+                log("warn", "收到停止指令，已中止批量作答")
+                break
+            if not _session_is_current(session_id, client):
+                raise chaoxing.NotLoggedIn("会话已切换，取消批量作答")
+            course_index = int(item.get("course_index") or 0)
+            course = courses_by_index.get(course_index)
+            if course is None:
+                continue
+            label = f"{item.get('chapter') or ''} · {item.get('name') or ''}".strip(" ·")
+            state.set_quiz_progress((position - 1) / total * 100, f"[{position}/{total}] {label}")
+            log("info", f"[{position}/{total}] {label}")
+            try:
+                if course_index not in points_cache:
+                    points_cache[course_index] = client.get_points(course)
+                result = _solve_quiz_item(client, course, points_cache[course_index],
+                                          item, ai, log)
+                if result.get("skipped"):
+                    skipped += 1
+                    log("dim", "   已交卷，跳过")
+                elif result.get("submitted"):
+                    solved += 1
+                    log("ok", f"   ✔ 已交卷：{result.get('count')} 题"
+                              + (f"，{result.get('missing')} 题未答" if result.get("missing") else ""))
+                else:
+                    failed += 1
+                    log("error", f"   ✘ 只暂存未交卷：{result.get('message')}")
+            except chaoxing.NotLoggedIn:
+                raise
+            except (chaoxing.ChaoxingError, AIError, OSError) as exc:
+                failed += 1
+                log("error", f"   ✘ 失败：{exc}")
+            state.set_quiz_progress(position / total * 100, f"[{position}/{total}] {label}")
+        summary = {"batch": True, "solved": solved, "failed": failed, "skipped": skipped,
+                   "count": total, "stopped": stopped}
+        state.set_quiz_progress(100, "已完成" if not stopped else "已停止")
+        log("info", f"批量作答结束：交卷 {solved}，失败 {failed}，跳过 {skipped}")
+    except chaoxing.NotLoggedIn as exc:
+        log("error", str(exc))
+        summary = {"batch": True, "solved": solved, "failed": failed, "skipped": skipped,
+                   "count": total, "stopped": stopped, "error": str(exc)}
+    except Exception as exc:  # noqa: BLE001
+        log("error", f"{type(exc).__name__}: {exc}")
+        summary = {"batch": True, "solved": solved, "failed": failed, "skipped": skipped,
+                   "count": total, "stopped": stopped, "error": str(exc)}
+    finally:
+        with state.lock:
+            if state.session_id == session_id:
+                state.quiz_running = False
+                state.quiz_summary = summary
+                state.quiz_cache.clear()
 
 
 def _scan_worker(client: chaoxing.Client, entries: list[tuple[int, chaoxing.Course]],
@@ -1413,6 +1552,91 @@ class Handler(BaseHTTPRequestHandler):
                 name="quiz-worker",
             ).start()
             return self._json({"ok": True})
+
+        if route == "/api/quizzes/solve-all":
+            client = self._require_client()
+            ai = ai_from_config()
+            if ai is None:
+                return self._error("请先在 AI 接口页保存 API Key", 400)
+            with STATE.lock:
+                all_courses = list(STATE.courses)
+                entries: list[tuple[int, chaoxing.Course]] = []
+                for raw in payload.get("indices") or []:
+                    try:
+                        index = int(raw)
+                    except (TypeError, ValueError):
+                        continue
+                    if 0 <= index < len(all_courses):
+                        entries.append((index, all_courses[index]))
+                if not entries:
+                    return self._error("请先选择要作答的课程", 400)
+                try:
+                    limit = max(0, int(payload.get("limit") or 0))
+                except (TypeError, ValueError):
+                    limit = 0
+                if STATE.client is not client:
+                    return self._error("会话已切换，请重试", 409)
+                if STATE.task_active():
+                    return self._error("已有任务在运行，请稍候", 409)
+                session_id = STATE.session_id
+                STATE.quiz_running = True
+                STATE.quiz_stop.clear()
+                STATE.quiz_logs.clear()
+                STATE.quiz_seq = 0
+                STATE.quiz_percent = 0
+                STATE.quiz_current = "准备"
+                STATE.quiz_summary = None
+            threading.Thread(
+                target=_quiz_solve_all_worker,
+                args=(client, entries, ai, session_id, limit),
+                daemon=True,
+                name="quiz-solve-all",
+            ).start()
+            return self._json({"ok": True})
+
+        if route == "/api/quiz/stop":
+            with STATE.lock:
+                STATE.quiz_stop.set()
+            return self._json({"ok": True})
+
+        if route == "/api/exam/ai-all":
+            client = self._require_client()
+            ai = ai_from_config()
+            if ai is None:
+                return self._error("请先在 AI 接口页保存 API Key", 400)
+            exam_id = str(payload.get("exam_id") or "")
+            with STATE.lock:
+                paper = STATE.exam_papers.get(exam_id)
+            if paper is None:
+                return self._error("考试会话已失效，请重新进入考试", 404)
+            answers: dict[str, str] = {}
+            failed = 0
+            for index, question in enumerate(paper.questions):
+                try:
+                    value = _ask_question(ai, question)
+                except AIError:
+                    failed += 1
+                    continue
+                answers[question.id] = value
+                raw = value
+                if question.type == "completion":
+                    parts = [part.strip() for part in re.split(r"[|\n]", value) if part.strip()]
+                    raw = parts if parts else [value]
+                elif question.type == "multiple" and isinstance(value, str):
+                    raw = list(value)
+                try:
+                    client.save_exam_answer(paper, index, question, raw)
+                except chaoxing.ExamError as exc:
+                    return self._error(str(exc), 409)
+                except (chaoxing.ChaoxingError, OSError) as exc:
+                    return self._error(str(exc), 400)
+            return self._json({
+                "ok": True,
+                "answers": answers,
+                "saved": sorted(paper.saved_ids),
+                "failed": failed,
+                "count": len(paper.questions),
+            })
 
         if route == "/api/quiz/ai":
             ai = ai_from_config()

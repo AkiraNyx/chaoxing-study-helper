@@ -54,6 +54,9 @@ EXAM_COVER_PATH = "/exam-ans/exam/phone/task-exam"
 EXAM_START_PATH = "/exam-ans/exam/phone/start"
 EXAM_PREVIEW_PATH = "/exam-ans/exam/phone/preview"
 EXAM_SUBMIT_PATH = "/exam-ans/exam/test/reVersionSubmitTestNew"
+EXAM_PAGE_PATH = "/exam-ans/exam/test/reVersionTestStartNew"
+EXAM_SAVE_PATH = "/exam-ans/exam/test/reVersionSubmitTestNew"
+EXAM_RETAKE_PATH = "/exam-ans/exam/phone/restartOp"
 
 # 考试人机验证走学习通独立的滑块验证码服务。
 CAPTCHA_CONF_URL = "https://captcha.chaoxing.com/captcha/get/conf"
@@ -322,6 +325,8 @@ class Exam:
     expire: str = ""
     enc_task: str = ""
     course_title: str = ""
+    # 考试列表里那条 onclick 的 data 地址（新版的 android/mtaskmsgspecial 入口）
+    entry_url: str = ""
 
 
 @dataclass
@@ -683,6 +688,7 @@ def parse_exam_list(html: str, course: Course) -> list[Exam]:
                 expire=(expire_el.text().strip() if expire_el else ""),
                 enc_task=(query.get("enc_task") or [""])[0],
                 course_title=course.title,
+                entry_url=data,
             ))
     return exams
 
@@ -1182,6 +1188,18 @@ class Client:
         return parse_exam_list(body, course)
 
     def exam_cover(self, course: Course, exam: Exam) -> dict:
+        if exam.entry_url:
+            # 2026-11 起 task-exam 返回「访问异常（请升级学习通APP最新版本）」，
+            # 列表项里的 android/mtaskmsgspecial 才是当前可用的考试入口。
+            url = exam.entry_url
+            if url.startswith("//"):
+                url = "https:" + url
+            elif url.startswith("/"):
+                url = self.exam_api + url
+            # 入口会 302 到 task-exam 再到真正的考试页，必须跟随跳转；
+            # 用 _exam_no_redirect 会在第一个 302 就停下，误判成「入口异常」。
+            code, body = self.request("GET", url, headers=self._exam_headers())
+            return self._finish_cover(course, exam, body, code, {}, url)
         params = {
             "redo": 1,
             "taskrefId": exam.exam_id,
@@ -1197,6 +1215,10 @@ class Client:
         }
         url = f"{self.exam_api}{EXAM_COVER_PATH}?" + urllib.parse.urlencode(params)
         status, body, headers = self._exam_no_redirect(url)
+        return self._finish_cover(course, exam, body, status, headers, url)
+
+    def _finish_cover(self, course: Course, exam: Exam, body: str, status: int,
+                      headers: dict, url: str) -> dict:
         location = headers.get("Location") or headers.get("location") or ""
         if status in (301, 302, 303, 307, 308):
             if "/exam-ans/exam/phone/look" in location:
@@ -1357,68 +1379,44 @@ class Client:
         captcha_validate = ""
         if cover["need_captcha"]:
             captcha_validate = self.solve_exam_captcha(cover)
-        status, body, headers = self._exam_no_redirect(
-            f"{self.exam_api}{EXAM_START_PATH}",
-            {
-                "courseId": course.course_id,
-                "classId": course.clazz_id,
-                "examId": exam.exam_id,
-                "source": 0,
-                "examAnswerId": cover["relation_id"],
-                "cpi": course.cpi,
-                "keyboardDisplayRequiresUserAction": 1,
-                "imei": self.imei,
-                "faceDetection": 0,
-                "facekey": "",
-                "faceDetectionResult": "",
-                "captchavalidate": captcha_validate,
-                "jt": 0,
-                "code": code,
-            },
-        )
-        if status in (301, 302, 303, 307, 308):
-            location = headers.get("Location") or headers.get("location") or ""
-            enc = (urllib.parse.parse_qs(urllib.parse.urlparse(location).query).get("enc") or [""])[0]
-            if not enc:
-                raise ExamError("开始考试成功但未拿到 enc 参数")
-            return self._fetch_exam_paper(course, exam, cover, enc)
-        if status == 200:
-            if self._is_login_page(body):
-                raise NotLoggedIn("登录已失效，请重新登录")
-            error = _exam_error_text(body)
+        # 2026-11 起手机 App 的 POST /exam/phone/start 会被拒
+        # （「访问异常（请升级学习通APP最新版本）」）。网页端走的是同一个路径的
+        # GET 跳转：query 带 examAnswerId/captchavalidate/jt，跟随 302 后就是试卷页。
+        params = {
+            "courseId": course.course_id,
+            "classId": course.clazz_id,
+            "examId": exam.exam_id,
+            "source": 0,
+            "examAnswerId": cover["relation_id"],
+            "cpi": course.cpi,
+            "keyboardDisplayRequiresUserAction": 1,
+            "captchavalidate": captcha_validate,
+            "jt": 0,
+            "faceDetectionResult": "",
+            "_v": f"{random.random():.16f}",
+        }
+        if code:
+            params["code"] = code
+        headers = self._exam_headers()
+        if cover.get("referer"):
+            headers["Referer"] = str(cover["referer"])
+        status, body = self.request(
+            "GET", f"{self.exam_api}{EXAM_START_PATH}", params=params, headers=headers)
+        if self._is_login_page(body):
+            raise NotLoggedIn("登录已失效，请重新登录")
+        error = _exam_error_text(body)
+        if error:
             if "验证码" in error:
                 if cover["need_captcha"]:
                     raise ExamBlocked("人机验证未通过，请重试；多次失败请改用学习通客户端")
                 raise ExamCodeRequired("考试码错误，请重新输入")
             if "人脸" in error:
                 raise ExamBlocked(error)
-            raise ExamError(error or f"开始考试失败（HTTP {status}）")
-        raise ChaoxingError(f"开始考试请求失败（HTTP {status}）")
+            raise ExamError(error)
+        return self._paper_from_html(course, exam, cover, body)
 
-    def _fetch_exam_paper(self, course: Course, exam: Exam, cover: dict, enc: str) -> ExamPaper:
-        code, body = self.request(
-            "GET", f"{self.exam_api}{EXAM_PREVIEW_PATH}",
-            params={
-                "courseId": course.course_id,
-                "classId": course.clazz_id,
-                "source": 0,
-                "imei": self.imei,
-                "start": 0,
-                "cpi": course.cpi,
-                "examRelationId": exam.exam_id,
-                "examRelationAnswerId": cover["relation_id"],
-                "monitorStatus": 0,
-                "monitorOp": -1,
-                "remainTimeParam": 0,
-                "relationAnswerLastUpdateTime": 0,
-                "enc": enc,
-            },
-            headers=self._exam_headers(),
-        )
-        if code != 200:
-            raise ChaoxingError(f"试卷请求失败（HTTP {code}）")
-        if self._is_login_page(body):
-            raise NotLoggedIn("登录已失效，请重新登录")
+    def _paper_from_html(self, course: Course, exam: Exam, cover: dict, body: str,
+                         enc: str = "") -> ExamPaper:
         error = _exam_error_text(body)
         if error:
             raise ExamError(error)
@@ -1444,6 +1442,112 @@ class Client:
         )
         paper.deadline = paper.fetched_at + (paper.enc_remain_time or paper.remain_time)
         return paper
+
+    def _fetch_exam_paper(self, course: Course, exam: Exam, cover: dict, enc: str) -> ExamPaper:
+        code, body = self.request(
+            "GET", f"{self.exam_api}{EXAM_PREVIEW_PATH}",
+            params={
+                "courseId": course.course_id,
+                "classId": course.clazz_id,
+                "source": 0,
+                "imei": self.imei,
+                "start": 0,
+                "cpi": course.cpi,
+                "examRelationId": exam.exam_id,
+                "examRelationAnswerId": cover["relation_id"],
+                "monitorStatus": 0,
+                "monitorOp": -1,
+                "remainTimeParam": 0,
+                "relationAnswerLastUpdateTime": 0,
+                "enc": enc,
+            },
+            headers=self._exam_headers(),
+        )
+        if code != 200:
+            raise ChaoxingError(f"试卷请求失败（HTTP {code}）")
+        if self._is_login_page(body):
+            raise NotLoggedIn("登录已失效，请重新登录")
+        return self._paper_from_html(course, exam, cover, body, enc)
+
+    # -- 考试：网页端协议（2026-11 起手机 App 接口会返回「访问异常」） ----------
+    def _exam_page(self, paper: ExamPaper, start: int) -> str:
+        params = {
+            "keyboardDisplayRequiresUserAction": 1,
+            "courseId": paper.course_id,
+            "classId": paper.clazz_id,
+            "source": 0,
+            "imei": self.imei,
+            "tId": paper.exam_id,
+            "id": paper.relation_id,
+            "p": 1,
+            "start": start,
+            "cpi": paper.cpi,
+            "monitorStatus": 0,
+            "monitorOp": -1,
+        }
+        code, body = self.request(
+            "GET", f"{self.exam_api}{EXAM_PAGE_PATH}", params=params,
+            headers=self._exam_headers())
+        if code != 200:
+            raise ChaoxingError(f"试卷页请求失败（HTTP {code}）")
+        if self._is_login_page(body):
+            raise NotLoggedIn("登录已失效，请重新登录")
+        error = _exam_error_text(body)
+        if error:
+            raise ExamError(error)
+        return body
+
+    def _exam_form(self, html: str) -> dict:
+        """把 submitTest 表单里的隐藏字段抠出来，作为提交时的表单数据。"""
+        fields: dict[str, str] = {}
+        for tag in re.findall(r"<input[^>]*>", html or ""):
+            name = re.search(r'name="([^"]+)"', tag)
+            if not name:
+                continue
+            value = re.search(r'value="([^"]*)"', tag)
+            fields[name.group(1)] = value.group(1) if value else ""
+        return fields
+
+    @staticmethod
+    def _exam_answer_value(question: ExamQuestion, raw) -> str:
+        if question.type == "multiple":
+            values = raw if isinstance(raw, (list, tuple)) else list(str(raw))
+            return "".join(str(item) for item in values)
+        if question.type == "judgement":
+            text = str(raw).strip().lower()
+            if not text:
+                return ""
+            return "true" if text in {"true", "对", "正确", "1", "√"} else "false"
+        if question.type == "completion":
+            values = raw if isinstance(raw, (list, tuple)) else [raw]
+            return ",".join(str(item) for item in values)
+        return str(raw)
+
+    def _exam_post(self, paper: ExamPaper, fields: dict, temp_save: bool) -> dict:
+        params = {
+            "classId": paper.clazz_id,
+            "courseId": paper.course_id,
+            "cpi": paper.cpi,
+            "testPaperId": paper.exam_id,
+            "testUserRelationId": paper.relation_id,
+            "tempSave": "true" if temp_save else "false",
+            "version": 1,
+        }
+        if not temp_save:
+            fields = dict(fields)
+            fields["timeOver"] = "false"
+        code, body = self.request(
+            "POST", f"{self.exam_api}{EXAM_SAVE_PATH}", params=params, data=fields,
+            headers=self._exam_headers())
+        if code != 200:
+            raise ChaoxingError(f"考试提交请求失败（HTTP {code}）")
+        try:
+            result = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise ExamError(f"考试提交响应异常：{body[:120]}") from exc
+        if str(result.get("status")) != "success":
+            raise ExamError(str(result.get("msg") or "提交失败"))
+        return result
 
     def _submit_exam_one(self, paper: ExamPaper, index: int, question: Optional[ExamQuestion],
                          raw, final: bool) -> dict:
@@ -1518,14 +1622,20 @@ class Client:
         with paper.lock:
             if paper.finalized:
                 raise ExamError("考试已交卷")
-            return self._submit_exam_one(paper, index, question, raw, final=False)
+            html = self._exam_page(paper, index)
+            fields = self._exam_form(html)
+            fields[f"answer{question.id}"] = self._exam_answer_value(question, raw)
+            result = self._exam_post(paper, fields, temp_save=True)
+            paper.saved_ids.add(question.id)
+            return {"saved": True, "status": result.get("status")}
 
     def finalize_exam(self, paper: ExamPaper) -> dict:
         """只交卷，不重复提交每道题。"""
         with paper.lock:
             if paper.finalized:
                 raise ExamError("考试已交卷")
-            result = self._submit_exam_one(paper, 0, None, None, final=True)
+            html = self._exam_page(paper, max(0, len(paper.questions) - 1))
+            result = self._exam_post(paper, self._exam_form(html), temp_save=False)
             paper.finalized = True
             return {
                 "saved": len(paper.saved_ids),
@@ -1545,7 +1655,7 @@ class Client:
                 empty = raw == "" or raw == []
                 if empty and question.id not in paper.saved_ids:
                     continue
-                self._submit_exam_one(paper, index, question, raw, final=False)
+                self.save_exam_answer(paper, index, question, raw)
             return self.finalize_exam(paper)
 
     # -- 课程 / 章节 / 任务点 ----------------------------------------------

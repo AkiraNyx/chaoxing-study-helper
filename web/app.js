@@ -308,6 +308,8 @@ async function pollQuiz() {
       appendQuizLogs(data.logs);
     }
     setQuizProgress(data.percent, data.current);
+    const stopButton = $("#quizSolveStop");
+    if (stopButton) stopButton.hidden = !data.running;
     if (data.running) {
       quizWasRunning = true;
       quizPollTimer = window.setTimeout(pollQuiz, 600);
@@ -548,6 +550,39 @@ function quizStep(delta) {
   if (next < 0 || next >= quizView.questions.length) return;
   quizView.index = next;
   renderQuizQuestion();
+}
+
+async function startQuizSolveAll() {
+  if (!state.selected.size) return toast("先在「刷课」页勾选课程", "warn");
+  const pending = (state.quizItems || []).filter((item) => !item.passed).length;
+  if (!pending) return toast("没有待作答的章节测验", "warn");
+  const ok = window.confirm(
+    `将用 AI 依次作答 ${pending} 个未完成的章节测验，并直接交卷。\n交卷后不能修改，确定继续吗？`
+  );
+  if (!ok) return;
+  const button = $("#quizSolveAll");
+  button.disabled = true;
+  try {
+    await api("/api/quizzes/solve-all", postJson({ indices: [...state.selected] }));
+    quizSince = 0;
+    quizWasRunning = true;
+    state.quizLoaded = false;
+    pollQuiz();
+    toast(`开始批量作答：${pending} 个测验`, "info");
+  } catch (error) {
+    toast(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function stopQuizSolveAll() {
+  try {
+    await api("/api/quiz/stop", postJson({}));
+    toast("已请求停止批量作答", "warn");
+  } catch (error) {
+    toast(error.message, "error");
+  }
 }
 
 async function aiFillQuestion() {
@@ -1125,6 +1160,44 @@ async function aiFillExamQuestion() {
     persistExamAnswers();
     await saveExamAnswer(question);
     renderExamQuestion();
+  } catch (error) {
+    if (error.status !== 401) toast(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function aiFillExamAll() {
+  const paper = state.examPaper;
+  if (!paper || state.examSubmitting) return;
+  const button = $("#examAiAll");
+  button.disabled = true;
+  try {
+    toast(`AI 正在作答 ${paper.questions.length} 道题…`, "info");
+    const data = await api("/api/exam/ai-all", postJson({ exam_id: paper.exam_id }));
+    const answers = data.answers || {};
+    let filled = 0;
+    paper.questions.forEach((question) => {
+      const raw = answers[question.id];
+      if (raw === undefined) return;
+      const value = String(raw);
+      if (question.type === "completion") {
+        const parts = value.split(/[|\n]/).map((item) => item.trim()).filter(Boolean);
+        state.examAnswers[question.id] = parts.length ? parts : [value];
+      } else {
+        state.examAnswers[question.id] = value;
+      }
+      filled += 1;
+    });
+    persistExamAnswers();
+    renderExamQuestion();
+    renderExamSheet();
+    updateExamProgress();
+    const failed = Number(data.failed) || 0;
+    toast(
+      `AI 已作答 ${filled} / ${paper.questions.length} 题` + (failed ? `，${failed} 题失败` : ""),
+      failed ? "warn" : "ok"
+    );
   } catch (error) {
     if (error.status !== 401) toast(error.message, "error");
   } finally {
@@ -2509,6 +2582,9 @@ function bindUi() {
   $("#quizPrev").addEventListener("click", () => quizStep(-1));
   $("#quizNext").addEventListener("click", () => quizStep(1));
   $("#quizAi").addEventListener("click", aiFillQuestion);
+  $("#quizSolveAll").addEventListener("click", startQuizSolveAll);
+  $("#quizSolveStop").addEventListener("click", stopQuizSolveAll);
+  $("#examAiAll").addEventListener("click", aiFillExamAll);
   $("#quizSubmit").addEventListener("click", submitQuizView);
 
   $("#examRefresh").addEventListener("click", () => loadExams(true));
