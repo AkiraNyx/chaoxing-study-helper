@@ -1308,8 +1308,11 @@ class Handler(BaseHTTPRequestHandler):
                         "title": exam.title,
                         "status": exam.status,
                         "expire": exam.expire,
-                        "completed": "已完成" in exam.status,
+                        # 「待重考」也是已交过卷的状态：必须先 restartOp 才能重新开考
+                        "completed": ("已完成" in exam.status) or ("待重考" in exam.status),
                     }
+                    retake_ready = "待重考" in exam.status
+                    item["retake_ready"] = retake_ready
                     if item["completed"]:
                         # 已完成的考试才有成绩和重考次数，顺手从结果页带出来
                         try:
@@ -1322,6 +1325,10 @@ class Handler(BaseHTTPRequestHandler):
                         item["retake_used"] = result.get("retake_used") or 0
                         item["retake_left"] = max(
                             0, item["retake_allowed"] - item["retake_used"])
+                        if retake_ready and not item["retake_left"]:
+                            # 「待重考」本身说明至少还有一次；次数详情在结果页里，
+                            # 这个状态下拿不到，就先按 1 次可用来给出入口。
+                            item["retake_left"] = 1
                     items.append(item)
             items.sort(key=lambda item: (item["completed"], item["course"], item["title"]))
             return self._json({"ok": True, "exams": items, "errors": errors})

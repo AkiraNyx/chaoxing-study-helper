@@ -772,6 +772,11 @@ function renderExamList() {
       retake.className = "exam-retake";
       retake.textContent = `重考 ${item.retake_used || 0}/${item.retake_allowed}`;
       row.appendChild(retake);
+    } else if (item.retake_ready) {
+      const retake = document.createElement("span");
+      retake.className = "exam-retake";
+      retake.textContent = "可重考";
+      row.appendChild(retake);
     }
     const action = document.createElement("button");
     action.type = "button";
