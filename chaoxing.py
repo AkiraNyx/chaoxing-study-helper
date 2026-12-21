@@ -2250,7 +2250,8 @@ class Runner:
                  emit: Callable[[str, str], None],
                  progress: Callable[[int, str], None],
                  on_stats: Optional[Callable[[dict], None]] = None,
-                 answer_ai: Optional[Callable[[dict], str]] = None):
+                 answer_ai: Optional[Callable[[dict], str]] = None,
+                 answer_quiz: Optional[Callable[[Quiz, Job], dict]] = None):
         self.client = client
         self.options = options
         self.stop_event = stop_event
@@ -2259,6 +2260,9 @@ class Runner:
         self.on_stats = on_stats
         # 课中题的作答回调：入参是题目 dict，返回 "A,B,C" 这样的选项串。
         self.answer_ai = answer_ai
+        # 章节测验的作答回调：入参 (Quiz, Job)，返回 {题目 id: 答案}；不提供则排队等人工。
+        self.answer_quiz = answer_quiz
+        self.quizzes: list[dict] = []
         self.last_percent = 0
         self.stats = {"done": 0, "failed": 0, "skipped": 0, "chapters": 0}
         self.deferred: list[tuple[Course, Point, Job, dict]] = []
@@ -2362,12 +2366,43 @@ class Runner:
 
         if self.deferred and not self.stop_event.is_set():
             self._log("info", f"开始处理排队的 {len(self.deferred)} 个章节测验")
-            for course, point, job, _info in self.deferred:
+            for course, point, job, info in self.deferred:
                 if self.stop_event.is_set():
                     break
-                self._log("warn", f"  章节测验暂未自动作答，请到「做题」页处理：{course.title} · {point.title}")
-                self.manual.append(f"{course.title} · {point.title} · 章节测验")
-                self._skip()
+                label = job.name or job.jobid
+                if self.answer_quiz is None:
+                    self._log("warn", f"  章节测验暂未自动作答，请到「做题」页处理：{course.title} · {point.title}")
+                    self.manual.append(f"{course.title} · {point.title} · 章节测验")
+                    self._skip()
+                    continue
+                self._report_progress(self.last_percent, f"{course.title} · {point.title} · 章节测验")
+                try:
+                    quiz = self.client.get_quiz(course, job, info)
+                except ChaoxingError as exc:
+                    self._log("error", f"  ✘ 读取测验失败：{label} — {exc}")
+                    self.stats["failed"] += 1
+                    self._notify_stats()
+                    continue
+                self._log("info", f"  ▶ 章节测验：{label}（{len(quiz.questions)} 题）")
+                try:
+                    answers = self.answer_quiz(quiz, job)
+                except Exception as exc:  # noqa: BLE001 - 作答回调不能打断整体收尾
+                    self._log("warn", f"     AI 作答失败：{exc}")
+                    answers = {}
+                missing = sum(1 for q in quiz.questions if not answers.get(q.id))
+                ok, message = self.client.submit_quiz(quiz, answers, save_only=missing > 0)
+                if ok and missing == 0:
+                    self._log("ok", f"     ✔ 已交卷：{len(quiz.questions)} 题")
+                    self._count(True)
+                elif ok:
+                    self._log("warn", f"     已暂存 {len(quiz.questions) - missing}/{len(quiz.questions)} 题（{missing} 题未答），请到「做题」页手动交卷")
+                    self.manual.append(f"{course.title} · {point.title} · 章节测验未交卷")
+                    self._skip()
+                else:
+                    self._log("error", f"     ✘ 交卷失败：{message}")
+                    self._count(False)
+                self.quizzes.append({"course": course.title, "chapter": point.title,
+                                     "label": label})
 
         summary = {
             "done": self.stats["done"],
@@ -2376,6 +2411,7 @@ class Runner:
             "chapters": self.stats["chapters"],
             "unconfirmed": len(self.unconfirmed),
             "manual": len(self.manual),
+            "quizzes": len(self.quizzes),
             "elapsed": round(time.time() - started),
             "stopped": self.stop_event.is_set(),
         }
@@ -2401,6 +2437,10 @@ class Runner:
         label = job.name or job.jobid
         if job.type == "video":
             result = self._study_video(course, job, info)
+            if self.stop_event.is_set() and result is False:
+                # 用户手动停止不算失败，下次续播会从这里继续
+                self._log("dim", "  已停止，未计入失败")
+                return
             if result is None:
                 self.unconfirmed.append(f"{course.title} · {point.title} · {label}")
                 self._skip()
@@ -2431,7 +2471,10 @@ class Runner:
             self._count(ok)
         elif job.type in {"workid", "work"}:
             self.deferred.append((course, point, job, info))
-            self._log("warn", f"  - 章节测验已排队，放到最后统一处理：{label}")
+            if self.answer_quiz is not None:
+                self._log("dim", f"  - 章节测验已排队，放到最后自动作答：{label}")
+            else:
+                self._log("warn", f"  - 章节测验已排队，放到最后统一处理：{label}")
         elif job.type == "live":
             self._log("warn", f"  - 跳过直播任务：{label}")
             self._skip()

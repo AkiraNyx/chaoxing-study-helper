@@ -589,6 +589,20 @@ def _ask_question(ai: AIClient, question) -> str:
     return _normalize_quiz_answer(question, reply)
 
 
+def _brush_quiz_answer(quiz, job) -> dict:
+    """刷课收尾时的章节测验作答：逐题问 AI，返回 {题目 id: 答案}。"""
+    ai = ai_from_config()
+    if ai is None:
+        return {}
+    answers: dict[str, str] = {}
+    for question in quiz.questions:
+        try:
+            answers[question.id] = _ask_question(ai, question)
+        except AIError:
+            answers[question.id] = ""
+    return answers
+
+
 def _video_quiz_answer(question: dict) -> str:
     """视频课中题的作答回调，返回提交用的选项串（"A,B,C"）。
 
@@ -910,6 +924,9 @@ def _exam_auto_worker(client: chaoxing.Client, course: chaoxing.Course, exam: ch
         if _session_is_current(session_id, client):
             state.add_exam_log(level, text)
 
+    def stopped() -> bool:
+        return state.exam_auto_stop.is_set()
+
     try:
         if websocket is None:
             raise RuntimeError("缺少 websocket-client，无法驱动内置浏览器")
@@ -976,6 +993,8 @@ def _exam_auto_worker(client: chaoxing.Client, course: chaoxing.Course, exam: ch
         answered = 0
         total = 0
         while answered < 120:
+            if stopped():
+                raise RuntimeError("收到停止指令，已中止自动考试")
             info = cdp.eval(EXAM_READ_JS)
             if not isinstance(info, dict) or info.get("missing"):
                 raise RuntimeError(f"页面没有题目：{info}")
@@ -1015,7 +1034,11 @@ def _exam_auto_worker(client: chaoxing.Client, course: chaoxing.Course, exam: ch
                             wait = remain - 49 * 60 + 20
                             log("info", f"等待 {wait} 秒满足「开考 10 分钟内不允许交卷」")
                             state.set_exam_progress(92, "等待交卷窗口")
-                            time.sleep(wait)
+                            deadline = time.time() + wait
+                            while time.time() < deadline and not stopped():
+                                time.sleep(1.0)
+                            if stopped():
+                                raise RuntimeError("收到停止指令，已中止自动考试")
                     log("info", "交卷")
                     cdp.eval("submitForm(false, function(){}, true); 'ok'")
                     time.sleep(3)
@@ -1242,7 +1265,7 @@ def _brush_worker(client: chaoxing.Client, courses: list[chaoxing.Course], optio
 
     started = time.time()
     runner = chaoxing.Runner(client, options, STATE.stop_event, emit, progress, on_stats,
-                             answer_ai=_video_quiz_answer)
+                             answer_ai=_video_quiz_answer, answer_quiz=_brush_quiz_answer)
 
     def partial(error: Optional[str] = None) -> dict:
         summary = {
@@ -1280,7 +1303,7 @@ def _brush_worker(client: chaoxing.Client, courses: list[chaoxing.Course], optio
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "ChaoxingHelper/1.1.15"
+    server_version = "ChaoxingHelper/1.1.16"
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *args):  # 静默

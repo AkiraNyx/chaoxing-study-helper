@@ -2436,6 +2436,7 @@ function summarize(summary) {
   if (summary.skipped) parts.push(`跳过 ${summary.skipped}`);
   if (summary.unconfirmed) parts.push(`待核验 ${summary.unconfirmed}`);
   if (summary.manual) parts.push(`需人工 ${summary.manual}`);
+  if (summary.quizzes) parts.push(`测验已答 ${summary.quizzes}`);
   parts.push(`用时 ${fmtTime(summary.elapsed)}`);
   toast(parts.join(" · "), summary.failed ? "warn" : "ok");
 }
